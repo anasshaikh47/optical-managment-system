@@ -1,10 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { updateSession } from "@/lib/supabase/middleware";
 
+const MIDDLEWARE_AUTH_TIMEOUT_MS = 3000;
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Static assets and auth callback bypass
+  // Static assets, API routes, and auth callback bypass
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/api") ||
@@ -16,36 +18,49 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // Update session and retrieve authenticated user
-  const { supabaseResponse, user, hasAuthCookie } = await updateSession(request);
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-  const isAuthenticated = !!user || hasAuthCookie;
-  const isLoginPage = pathname === "/login";
+  try {
+    // Update session and retrieve authenticated user with strict 3000ms timeout
+    const { supabaseResponse, user, hasAuthCookie } = await Promise.race([
+      updateSession(request),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(new Error("Middleware auth verification timed out"));
+        }, MIDDLEWARE_AUTH_TIMEOUT_MS);
+      }),
+    ]);
 
-  // If user is not authenticated and trying to access dashboard/pos/protected pages
-  if (!isAuthenticated && !isLoginPage) {
-    const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("redirect", pathname);
-    return NextResponse.redirect(loginUrl);
+    const isAuthenticated = !!user || hasAuthCookie;
+    const isLoginPage = pathname === "/login";
+    const isSwitchAccount =
+      isLoginPage && request.nextUrl.searchParams.get("switch") === "true";
+
+    // If user is not authenticated and trying to access dashboard/pos/protected pages
+    if (!isAuthenticated && !isLoginPage) {
+      const loginUrl = new URL("/login", request.url);
+      loginUrl.searchParams.set("redirect", pathname);
+      return NextResponse.redirect(loginUrl);
+    }
+
+    // If user is already authenticated and visits /login, redirect to dashboard
+    if (isAuthenticated && isLoginPage && !isSwitchAccount) {
+      return NextResponse.redirect(new URL("/dashboard", request.url));
+    }
+
+    return supabaseResponse;
+  } catch (error) {
+    console.warn("Middleware auth timeout/error fallback:", error);
+    return NextResponse.next();
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
   }
-
-  // If user is already authenticated and visits /login, redirect to dashboard
-  if (isAuthenticated && isLoginPage) {
-    return NextResponse.redirect(new URL("/dashboard", request.url));
-  }
-
-  return supabaseResponse;
 }
 
 export const config = {
   matcher: [
-    /*
-     * Match all request paths except for:
-     * - _next/static (static files)
-     * - _next/image (image optimization files)
-     * - favicon.ico (favicon file)
-     * - public files (svg, png, jpg, etc.)
-     */
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|manifest.json|api/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };
